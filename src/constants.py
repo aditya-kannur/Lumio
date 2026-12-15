@@ -11,9 +11,9 @@ KNOWN_VERSIONS = [
 ]
 
 # Versions that have full API reference data (see PRD Section 3 limitation).
+# Indexed OpenAPI chunks are tagged "2025-09-03".
 REFERENCE_AVAILABLE_VERSIONS = [
     "2025-09-03",
-    "2026-03-11",
 ]
 
 # Document type labels used throughout ingestion and retrieval.

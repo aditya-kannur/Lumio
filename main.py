@@ -1,17 +1,17 @@
 from contextlib import asynccontextmanager
-from fastapi.responses import JSONResponse
-
-from fastapi import FastAPI
-from pydantic import BaseModel
 import traceback
 
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+import src.constants as constants
+from src.graph import build_graph
 from src.retrieval_pipeline import (
     load_all_chunks,
     build_chroma_collection,
     build_bm25_index,
 )
-
-from src.graph import build_graph
 
 
 class AskRequest(BaseModel):
@@ -29,6 +29,17 @@ _conversation_history = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     chunks = load_all_chunks()
+
+    # Keep REFERENCE_AVAILABLE_VERSIONS synced with actual indexed reference chunks
+    indexed_ref_versions = sorted(
+        {
+            chunk.get("version")
+            for chunk in chunks
+            if chunk.get("doc_type") == "reference" and chunk.get("version")
+        }
+    )
+    if indexed_ref_versions:
+        constants.REFERENCE_AVAILABLE_VERSIONS[:] = indexed_ref_versions
 
     collection = build_chroma_collection(chunks)
     bm25 = build_bm25_index(chunks)
@@ -68,9 +79,12 @@ def ask(req: AskRequest):
 
         result = _pipeline["graph"].invoke(state)
 
+        # Store only compact fields so raw retrieved chunks do not bloat prompts
         history.append({
             "question": req.question,
-            "response": result,
+            "understood": result.get("understood"),
+            "answer": result.get("answer") or result.get("message"),
+            "status": result.get("status"),
         })
 
         # Keep only the latest 10 exchanges.
@@ -99,6 +113,9 @@ def ask(req: AskRequest):
             "generation_error",
             "verification_error",
             "verification_failed",
+            "verification_failed_final",
+            "hallucination_flagged",
+            "unsupported_graph_flow",
         }:
             return {
                 "type": "error",

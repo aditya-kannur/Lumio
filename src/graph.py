@@ -1,9 +1,12 @@
+import logging
 from typing import TypedDict, Optional, List
 
 from dotenv import load_dotenv
 from langgraph.graph import StateGraph, END
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 from src.query_understanding import understand_query
 from src.router import route_query
@@ -20,10 +23,6 @@ from src.messages import (
     VERIFICATION_ERROR_MESSAGE,
 )
 
-
-# ---------------------------------------------------------------------------
-# PIPELINE STATE
-# ---------------------------------------------------------------------------
 
 class PipelineState(TypedDict, total=False):
     question: str
@@ -55,10 +54,6 @@ class PipelineState(TypedDict, total=False):
     message: str
 
 
-# ---------------------------------------------------------------------------
-# QUERY UNDERSTANDING
-# ---------------------------------------------------------------------------
-
 def understand_node(state: PipelineState):
     try:
         understood = understand_query(
@@ -67,43 +62,30 @@ def understand_node(state: PipelineState):
         )
 
         state["understood"] = understood
-
         state["status"] = "understood"
-        state["message"] = (
-            "Query understanding completed successfully."
-        )
+        state["message"] = "Query understanding completed successfully."
 
-    except Exception:
+    except Exception as exc:
+        logger.exception("understand_node failed: %s", exc)
         state["status"] = "understanding_error"
         state["message"] = UNDERSTANDING_ERROR_MESSAGE
 
     return state
 
 
-# ---------------------------------------------------------------------------
-# ROUTING
-# ---------------------------------------------------------------------------
-
 def route_node(state: PipelineState):
-    if state["status"] != "understood":
+    if state.get("status") != "understood":
         return state
 
     try:
-        routing = route_query(
-            state["understood"]
-        )
+        routing = route_query(state["understood"])
 
         state["routing"] = routing
-
-        routing_status = routing.get(
-            "status"
-        )
+        routing_status = routing.get("status")
 
         if routing_status == "ready":
             state["status"] = "ready"
-            state["message"] = (
-                "Query routed successfully to the retrieval pipeline."
-            )
+            state["message"] = "Query routed successfully to the retrieval pipeline."
 
         elif routing_status == "needs_clarification":
             state["status"] = "needs_clarification"
@@ -115,8 +97,8 @@ def route_node(state: PipelineState):
         elif routing_status == "not_found":
             state["status"] = "not_found"
             state["message"] = (
-                "The requested query could not be routed to a supported "
-                "documentation source."
+                routing.get("message")
+                or "The requested query could not be routed to a supported documentation source."
             )
 
         else:
@@ -126,16 +108,13 @@ def route_node(state: PipelineState):
                 f"{routing_status}"
             )
 
-    except Exception:
+    except Exception as exc:
+        logger.exception("route_node failed: %s", exc)
         state["status"] = "routing_error"
         state["message"] = ROUTING_ERROR_MESSAGE
 
     return state
 
-
-# ---------------------------------------------------------------------------
-# RETRIEVAL + GRADING
-# ---------------------------------------------------------------------------
 
 def retrieve_node(
     state: PipelineState,
@@ -143,14 +122,11 @@ def retrieve_node(
     bm25,
     chunks,
 ):
-    if state["status"] != "ready":
+    if state.get("status") != "ready":
         return state
 
     routing = state["routing"]
 
-    # Migration remains outside this graph's non-hop execution path.
-    # The dedicated migration decomposition owns hop sequencing and global
-    # grading; this graph test intentionally excludes that mechanism.
     if state["understood"].get("intent") == "migration":
         state["status"] = "unsupported_graph_flow"
         state["message"] = (
@@ -160,20 +136,12 @@ def retrieve_node(
         return state
 
     try:
-        expected_version = routing.get(
-            "version"
-        )
-
-        doc_types = routing.get(
-            "doc_types",
-            []
-        )
+        expected_version = routing.get("version")
+        doc_types = routing.get("doc_types", [])
 
         if not doc_types:
             state["status"] = "retrieval_error"
-            state["message"] = (
-                "Routing did not provide a document type for retrieval."
-            )
+            state["message"] = "Routing did not provide a document type for retrieval."
             return state
 
         expected_doc_type = (
@@ -189,10 +157,6 @@ def retrieve_node(
         ):
             version = expected_version or routing.get("version")
 
-            # Reference uses one hard-filtered hybrid retrieval. Diagnostic
-            # uses both routed document types and merges the complete result
-            # set before the single grading call. This preserves the
-            # architecture's "retrieve -> one global grade" contract.
             if len(doc_types) == 1:
                 return hybrid_retrieve(
                     query=search_query,
@@ -230,10 +194,7 @@ def retrieve_node(
             chunks_by_id = {chunk["chunk_id"]: chunk for chunk in chunks}
             return [chunks_by_id[cid] for cid in fused_ids if cid in chunks_by_id]
 
-        state["retrieval_attempts"] = (
-            state.get("retrieval_attempts", 0)
-            + 1
-        )
+        state["retrieval_attempts"] = state.get("retrieval_attempts", 0) + 1
 
         graded_result = retrieve_and_grade(
             question=state["question"],
@@ -245,33 +206,19 @@ def retrieve_node(
         state["graded_result"] = graded_result
 
         if graded_result.get("status") != "found":
-
             state["status"] = "not_found"
             state["message"] = (
                 graded_result.get("message")
-                or (
-                    "Retrieval and grading could not find "
-                    "sufficient evidence."
-                )
+                or "Retrieval and grading could not find sufficient evidence."
             )
-
             return state
 
-        state["chunks"] = graded_result.get(
-            "chunks",
-            []
-        )
-
-        state["search_query"] = graded_result.get(
-            "search_query",
-            state["question"],
-        )
+        state["chunks"] = graded_result.get("chunks", [])
+        state["search_query"] = graded_result.get("search_query", state["question"])
 
         if not state["chunks"]:
             state["status"] = "not_found"
-            state["message"] = (
-                "Grading reported success but returned no evidence chunks."
-            )
+            state["message"] = "Grading reported success but returned no evidence chunks."
             return state
 
         state["status"] = "found"
@@ -280,32 +227,20 @@ def retrieve_node(
             f"{len(state['chunks'])} evidence chunk(s) selected."
         )
 
-    except Exception:
+    except Exception as exc:
+        logger.exception("retrieve_node failed: %s", exc)
         state["status"] = "retrieval_error"
         state["message"] = RETRIEVAL_ERROR_MESSAGE
 
     return state
 
 
-# ---------------------------------------------------------------------------
-# GENERATION
-# ---------------------------------------------------------------------------
-
 def generate_node(state: PipelineState):
-    if state["status"] not in {
-        "found",
-        "verification_failed",
-    }:
+    if state.get("status") not in {"found", "verification_failed"}:
         return state
 
     try:
-        state["generation_attempts"] = (
-            state.get(
-                "generation_attempts",
-                0,
-            )
-            + 1
-        )
+        state["generation_attempts"] = state.get("generation_attempts", 0) + 1
 
         generation_result = generate_answer(
             state["question"],
@@ -315,33 +250,23 @@ def generate_node(state: PipelineState):
         state["generation_result"] = generation_result
 
         if generation_result.get("status") != "found":
-            state["status"] = generation_result.get(
-                "status",
-                "generation_error",
-            )
-            state["message"] = generation_result.get(
-                "answer"
-            ) or GENERATION_ERROR_MESSAGE
+            state["status"] = generation_result.get("status", "generation_error")
+            state["message"] = generation_result.get("answer") or GENERATION_ERROR_MESSAGE
             return state
 
         state["status"] = "generated"
-        state["message"] = (
-            "Answer generated successfully from graded evidence."
-        )
+        state["message"] = "Answer generated successfully from graded evidence."
 
-    except Exception:
+    except Exception as exc:
+        logger.exception("generate_node failed: %s", exc)
         state["status"] = "generation_error"
         state["message"] = GENERATION_ERROR_MESSAGE
 
     return state
 
 
-# ---------------------------------------------------------------------------
-# VERIFICATION
-# ---------------------------------------------------------------------------
-
 def verify_node(state: PipelineState):
-    if state["status"] != "generated":
+    if state.get("status") != "generated":
         return state
 
     try:
@@ -351,119 +276,69 @@ def verify_node(state: PipelineState):
             generation_result=state["generation_result"],
         )
 
-        state["verification"] = verified_result.get(
-            "verification"
-        )
+        state["verification"] = verified_result.get("verification")
 
         if verified_result.get("status") == "ok":
-
-            state["answer"] = verified_result.get(
-                "answer"
-            )
-
-            state["citations"] = verified_result.get(
-                "citations",
-                [],
-            )
-
-            state["used_chunk_ids"] = verified_result.get(
-                "used_chunk_ids",
-                [],
-            )
-
-            state["confidence"] = verified_result.get(
-                "confidence",
-                0.0,
-            )
-
+            state["answer"] = verified_result.get("answer")
+            state["citations"] = verified_result.get("citations", [])
+            state["used_chunk_ids"] = verified_result.get("used_chunk_ids", [])
+            state["confidence"] = verified_result.get("confidence", 0.0)
             state["verification_failure_type"] = None
-
             state["status"] = "ok"
-            state["message"] = (
-                "Answer passed verification and is ready for return."
-            )
-
+            state["message"] = "Answer passed verification and is ready for return."
             return state
 
-        verification = verified_result.get(
-            "verification",
-            {},
-        )
+        verification = verified_result.get("verification", {})
 
-        state["verification_failure_type"] = (
-            verification.get(
-                "failure_type",
-                "generation_issue",
-            )
+        state["verification_failure_type"] = verification.get(
+            "failure_type",
+            "generation_issue",
         )
+        state["confidence"] = verified_result.get("confidence", 0.0)
+        state["status"] = verified_result.get("status", "verification_failed")
+        state["message"] = verification.get("reason") or VERIFICATION_ERROR_MESSAGE
 
-        state["confidence"] = verified_result.get(
-            "confidence",
-            0.0,
-        )
-
-        state["status"] = verified_result.get(
-            "status",
-            "verification_failed",
-        )
-
-        state["message"] = (
-            verification.get("reason")
-            or VERIFICATION_ERROR_MESSAGE
-        )
-
-    except Exception:
+    except Exception as exc:
+        logger.exception("verify_node failed: %s", exc)
         state["status"] = "verification_error"
         state["message"] = VERIFICATION_ERROR_MESSAGE
 
     return state
 
 
-# ---------------------------------------------------------------------------
-# GRAPH ROUTING
-# ---------------------------------------------------------------------------
-
 def route_after_understanding(state):
-    if state["status"] == "understood":
+    if state.get("status") == "understood":
         return "route"
-
     return "end"
 
 
 def route_after_routing(state):
-    if state["status"] == "ready":
+    if state.get("status") == "ready":
         return "retrieve"
-
     return "end"
 
 
 def route_after_retrieval(state):
-    if state["status"] == "found":
+    if state.get("status") == "found":
         return "generate"
-
     return "end"
 
 
 def route_after_generation(state):
-    if state["status"] == "generated":
+    if state.get("status") == "generated":
         return "verify"
-
     return "end"
 
 
 def route_after_verification(state):
-    if state["status"] == "ok":
+    if state.get("status") == "ok":
         return "end"
 
-    if state["status"] != "verification_failed":
+    if state.get("status") != "verification_failed":
         return "end"
 
-    failure_type = state.get(
-        "verification_failure_type"
-    )
+    failure_type = state.get("verification_failure_type")
 
-    # Evidence problem:
-    # restart Retrieval → Grading → Generation, but keep the graph bounded.
     if failure_type == "evidence_issue":
         if state.get("retrieval_attempts", 0) < 2:
             return "retrieve"
@@ -475,54 +350,30 @@ def route_after_verification(state):
         )
         return "end"
 
-    # Generation problem:
-    # keep the same graded evidence and retry Generation.
     if failure_type == "generation_issue":
-
-        if state.get(
-            "generation_attempts",
-            0,
-        ) < 2:
+        if state.get("generation_attempts", 0) < 2:
             return "generate"
 
-        state["status"] = (
-            "verification_failed_final"
-        )
-
+        state["status"] = "verification_failed_final"
         state["message"] = (
             "Generation failed verification after "
             "the maximum retry. No unverified answer "
             "will be returned."
         )
-
         return "end"
 
     return "end"
 
-
-# ---------------------------------------------------------------------------
-# BUILD GRAPH
-# ---------------------------------------------------------------------------
 
 def build_graph(
     collection,
     bm25,
     chunks,
 ):
-    graph = StateGraph(
-        PipelineState
-    )
+    graph = StateGraph(PipelineState)
 
-    graph.add_node(
-        "understand",
-        understand_node,
-    )
-
-    graph.add_node(
-        "route",
-        route_node,
-    )
-
+    graph.add_node("understand", understand_node)
+    graph.add_node("route", route_node)
     graph.add_node(
         "retrieve",
         lambda state: retrieve_node(
@@ -532,70 +383,39 @@ def build_graph(
             chunks,
         ),
     )
+    graph.add_node("generate", generate_node)
+    graph.add_node("verify", verify_node)
 
-    graph.add_node(
-        "generate",
-        generate_node,
-    )
-
-    graph.add_node(
-        "verify",
-        verify_node,
-    )
-
-    graph.set_entry_point(
-        "understand"
-    )
+    graph.set_entry_point("understand")
 
     graph.add_conditional_edges(
         "understand",
         route_after_understanding,
-        {
-            "route": "route",
-            "end": END,
-        },
+        {"route": "route", "end": END},
     )
 
     graph.add_conditional_edges(
         "route",
         route_after_routing,
-        {
-            "retrieve": "retrieve",
-            "end": END,
-        },
+        {"retrieve": "retrieve", "end": END},
     )
 
     graph.add_conditional_edges(
         "retrieve",
         route_after_retrieval,
-        {
-            "generate": "generate",
-            "end": END,
-        },
+        {"generate": "generate", "end": END},
     )
 
     graph.add_conditional_edges(
         "generate",
         route_after_generation,
-        {
-            "verify": "verify",
-            "end": END,
-        },
+        {"verify": "verify", "end": END},
     )
 
     graph.add_conditional_edges(
         "verify",
         route_after_verification,
-        {
-            "generate": "generate",
-            "retrieve": "retrieve",
-            "end": END,
-        },
+        {"generate": "generate", "retrieve": "retrieve", "end": END},
     )
 
     return graph.compile()
-
-# ---------------------------------------------------------------------------
-# MAIN TEST
-# ---------------------------------------------------------------------------
-
