@@ -1,29 +1,9 @@
 """
 LLM grading for one retrieved evidence group.
-
-Flow:
-
-    RRF retrieval
-        ↓
-    complete reranked chunk set
-        ↓
-    ONE Gemini grading call
-        ↓
-    group-level evidence decision
-        ↓
-    sufficient → return selected evidence
-    insufficient → rewrite query → retrieve again
-
-Maximum Gemini grading calls:
-    MAX_RETRIES + 1
-
-With MAX_RETRIES = 2:
-    Attempt 1
-    Attempt 2
-    Attempt 3
 """
 
 import json
+import logging
 import os
 
 from dotenv import load_dotenv
@@ -37,8 +17,9 @@ from src.messages import (
     GRADER_ERROR_MESSAGE,
 )
 
-
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 client = genai.Client(
     api_key=os.environ["GEMINI_API_KEY"]
@@ -46,10 +27,6 @@ client = genai.Client(
 
 MODEL = "gemini-3.5-flash-lite"
 
-
-# ---------------------------------------------------------------------------
-# GROUP GRADING PROMPT
-# ---------------------------------------------------------------------------
 
 GROUP_GRADING_PROMPT = """
 You are the evidence grader for a version-aware developer documentation
@@ -137,55 +114,38 @@ Rules:
 """
 
 
-# ---------------------------------------------------------------------------
-# FORMAT RRF RESULTS
-# ---------------------------------------------------------------------------
-
 def _format_candidates(
     question,
     expected_version,
     expected_doc_type,
     chunks,
 ):
-    """
-    Convert the complete RRF result set into one grading group.
-    """
-
     candidates = []
 
     for candidate_id, chunk in enumerate(chunks):
-
-       candidates.append(
-    {
-        "candidate_id": candidate_id,
-        "chunk_id": chunk.get("chunk_id"),
-        "question": question,
-        "expected_version": expected_version,
-        "expected_doc_type": expected_doc_type,
-        "chunk_metadata": {
-            key: value
-            for key, value in chunk.items()
-            if key != "text"
-        },
-        "chunk_text": chunk.get("text", ""),
-    }
-    )
+        candidates.append(
+            {
+                "candidate_id": candidate_id,
+                "chunk_id": chunk.get("chunk_id"),
+                "question": question,
+                "expected_version": expected_version,
+                "expected_doc_type": expected_doc_type,
+                "chunk_metadata": {
+                    key: value
+                    for key, value in chunk.items()
+                    if key != "text"
+                },
+                "chunk_text": chunk.get("text", ""),
+            }
+        )
 
     return candidates
 
-
-# ---------------------------------------------------------------------------
-# PARSE GRADER RESPONSE
-# ---------------------------------------------------------------------------
 
 def _parse_grade_response(
     response_text,
     candidate_count,
 ):
-    """
-    Validate and normalize the Gemini group-grading response.
-    """
-
     result = json.loads(
         response_text.strip()
     )
@@ -198,95 +158,49 @@ def _parse_grade_response(
     results = {}
 
     for item in raw_results:
+        candidate_id = item.get("candidate_id")
 
-        candidate_id = item.get(
-            "candidate_id"
-        )
-
-        if not isinstance(
-            candidate_id,
-            int,
-        ):
+        if not isinstance(candidate_id, int):
             continue
 
-        if not (
-            0 <= candidate_id < candidate_count
-        ):
+        if not (0 <= candidate_id < candidate_count):
             continue
 
         results[candidate_id] = {
-            "relevant": bool(
-                item.get(
-                    "relevant",
-                    False,
-                )
-            ),
-            "version_correct": bool(
-                item.get(
-                    "version_correct",
-                    False,
-                )
-            ),
-            "doc_type_correct": bool(
-                item.get(
-                    "doc_type_correct",
-                    False,
-                )
-            ),
+            "relevant": bool(item.get("relevant", False)),
+            "version_correct": bool(item.get("version_correct", False)),
+            "doc_type_correct": bool(item.get("doc_type_correct", False)),
         }
 
     selected_ids = []
 
-    for candidate_id in result.get(
-        "selected_candidate_ids",
-        [],
-    ):
-
-        if not isinstance(
-            candidate_id,
-            int,
-        ):
+    for candidate_id in result.get("selected_candidate_ids", []):
+        if not isinstance(candidate_id, int):
             continue
 
-        if not (
-            0 <= candidate_id < candidate_count
-        ):
+        if not (0 <= candidate_id < candidate_count):
             continue
 
-        checks = results.get(
-            candidate_id,
-            {},
-        )
+        checks = results.get(candidate_id, {})
 
         if (
             checks.get("relevant", False)
             and checks.get("version_correct", False)
             and checks.get("doc_type_correct", False)
         ):
-            selected_ids.append(
-                candidate_id
-            )
+            selected_ids.append(candidate_id)
 
     evidence_sufficient = bool(
-        result.get(
-            "evidence_sufficient",
-            False,
-        )
+        result.get("evidence_sufficient", False)
     )
 
-    # Never allow "sufficient" with zero usable evidence.
     if not selected_ids:
         evidence_sufficient = False
 
-    rewritten_question = result.get(
-        "rewritten_question"
-    )
+    rewritten_question = result.get("rewritten_question")
 
     if (
-        not isinstance(
-            rewritten_question,
-            str,
-        )
+        not isinstance(rewritten_question, str)
         or not rewritten_question.strip()
     ):
         rewritten_question = None
@@ -296,18 +210,9 @@ def _parse_grade_response(
         "selected_candidate_ids": selected_ids,
         "results": results,
         "rewritten_question": rewritten_question,
-        "reason": str(
-            result.get(
-                "reason",
-                "",
-            )
-        ).strip(),
+        "reason": str(result.get("reason", "")).strip(),
     }
 
-
-# ---------------------------------------------------------------------------
-# ONE GROUP = ONE GEMINI CALL
-# ---------------------------------------------------------------------------
 
 def _grade_group(
     question,
@@ -316,21 +221,14 @@ def _grade_group(
     search_query,
     chunks,
 ):
-    """
-    Grade the COMPLETE RRF result set in exactly one Gemini call.
-    """
-
     if not chunks:
-
         return {
             "status": "no_candidates",
             "evidence_sufficient": False,
             "selected_candidate_ids": [],
             "selected_chunks": [],
             "rewritten_question": None,
-            "reason": (
-                "Retrieval returned no candidates."
-            ),
+            "reason": "Retrieval returned no candidates.",
         }
 
     candidates = _format_candidates(
@@ -352,7 +250,6 @@ def _grade_group(
     )
 
     try:
-
         response = client.models.generate_content(
             model=MODEL,
             contents=prompt,
@@ -373,7 +270,7 @@ def _grade_group(
         KeyError,
         ValueError,
     ) as exc:
-
+        logger.exception("Grader response validation failed: %s", exc)
         return {
             "status": "grader_error",
             "error_type": "invalid_grader_response",
@@ -384,7 +281,8 @@ def _grade_group(
             "reason": "Grader response could not be validated.",
         }
 
-    except Exception:
+    except Exception as exc:
+        logger.exception("Grader service call failed: %s", exc)
         return {
             "status": "grader_error",
             "error_type": "grader_service_error",
@@ -397,8 +295,7 @@ def _grade_group(
 
     selected_chunks = [
         chunks[candidate_id]
-        for candidate_id
-        in parsed["selected_candidate_ids"]
+        for candidate_id in parsed["selected_candidate_ids"]
     ]
 
     return {
@@ -412,10 +309,6 @@ def _grade_group(
     }
 
 
-# ---------------------------------------------------------------------------
-# RETRIEVE → GRADE → RETRY
-# ---------------------------------------------------------------------------
-
 def retrieve_and_grade(
     question,
     expected_version,
@@ -423,19 +316,6 @@ def retrieve_and_grade(
     retrieve_fn,
     on_attempt=None,
 ):
-    """
-    Retrieve and globally grade one evidence group.
-
-    The original user question is preserved.
-
-    search_query is the query actually sent to retrieval.
-
-    On insufficient evidence, Gemini may rewrite search_query.
-
-    Maximum attempts:
-        MAX_RETRIES + 1
-    """
-
     original_question = question
     search_query = question
 
@@ -443,37 +323,20 @@ def retrieve_and_grade(
         1,
         MAX_RETRIES + 2,
     ):
-
-        # --------------------------------------------------------------
-        # RETRIEVAL
-        # --------------------------------------------------------------
-
         retrieved = retrieve_fn(
             search_query,
             expected_version=expected_version,
         )
 
-        if isinstance(
-            retrieved,
-            dict,
-        ):
-            chunks = retrieved.get(
-                "chunks",
-                [],
-            )
+        if isinstance(retrieved, dict):
+            chunks = retrieved.get("chunks", [])
         else:
             chunks = retrieved
 
-        if not isinstance(
-            chunks,
-            list,
-        ):
+        if not isinstance(chunks, list):
             chunks = []
 
-        # Retrieval is already RRF-ranked.
-        chunks = chunks[
-            :MAX_GRADING_CHUNKS
-        ]
+        chunks = chunks[:MAX_GRADING_CHUNKS]
 
         if on_attempt:
             on_attempt(
@@ -484,27 +347,17 @@ def retrieve_and_grade(
                 }
             )
 
-        # --------------------------------------------------------------
-        # NO RETRIEVAL RESULTS
-        # --------------------------------------------------------------
-
         if not chunks:
-
             if attempt == MAX_RETRIES + 1:
                 return {
                     "status": "not_found",
+                    "evidence_sufficient": False,
                     "message": RETRIEVAL_NOT_FOUND_MESSAGE,
                     "attempts": attempt,
                     "original_question": original_question,
                     "search_query": search_query,
                 }
-
-            # Retry retrieval using the same query.
             continue
-
-        # --------------------------------------------------------------
-        # ONE GLOBAL GRADING CALL
-        # --------------------------------------------------------------
 
         grading = _grade_group(
             question=original_question,
@@ -514,82 +367,51 @@ def retrieve_and_grade(
             chunks=chunks,
         )
 
-        # --------------------------------------------------------------
-        # SUCCESS
-        # --------------------------------------------------------------
-
         if grading["status"] == "found":
             return {
                 "status": "found",
+                "evidence_sufficient": True,
                 "message": "Evidence found.",
                 "attempts": attempt,
                 "original_question": original_question,
                 "search_query": search_query,
-                "chunks": grading.get(
-                    "selected_chunks",
-                    [],
-                ),
-                "selected_candidate_ids": grading.get(
-                    "selected_candidate_ids",
-                    [],
-                ),
-                "grading_reason": grading.get(
-                    "reason",
-                    "",
-                ),
+                "chunks": grading.get("selected_chunks", []),
+                "selected_candidate_ids": grading.get("selected_candidate_ids", []),
+                "grading_reason": grading.get("reason", ""),
             }
 
-        # --------------------------------------------------------------
-        # GRADER ERROR
-        # --------------------------------------------------------------
-
         if grading["status"] == "grader_error":
-
             if attempt == MAX_RETRIES + 1:
                 return {
                     "status": "grading_error",
+                    "evidence_sufficient": False,
                     "message": GRADER_ERROR_MESSAGE,
                     "attempts": attempt,
                     "original_question": original_question,
                     "search_query": search_query,
-                    "error_type": grading.get(
-                        "error_type",
-                        "grader_error",
-                    ),
+                    "error_type": grading.get("error_type", "grader_error"),
                 }
-
             continue
 
-        # --------------------------------------------------------------
-        # INSUFFICIENT EVIDENCE
-        # --------------------------------------------------------------
-
-        rewritten_question = grading.get(
-            "rewritten_question"
-        )
+        rewritten_question = grading.get("rewritten_question")
 
         if rewritten_question:
             search_query = rewritten_question
 
-        # --------------------------------------------------------------
-        # FINAL FAILURE
-        # --------------------------------------------------------------
-
         if attempt == MAX_RETRIES + 1:
             return {
                 "status": "not_found",
+                "evidence_sufficient": False,
                 "message": NOT_FOUND_MESSAGE,
                 "attempts": attempt,
                 "original_question": original_question,
                 "search_query": search_query,
-                "grading_reason": grading.get(
-                    "reason",
-                    "",
-                ),
+                "grading_reason": grading.get("reason", ""),
             }
 
     return {
         "status": "not_found",
+        "evidence_sufficient": False,
         "message": NOT_FOUND_MESSAGE,
         "attempts": MAX_RETRIES + 1,
         "original_question": original_question,
@@ -597,39 +419,18 @@ def retrieve_and_grade(
     }
 
 
-# ---------------------------------------------------------------------------
-# LEGACY MULTI-GROUP API
-# ---------------------------------------------------------------------------
-#
-# This is deliberately retained for the current migration implementation.
-#
-# Migration will be changed in the next step so that all migration-hop
-# evidence is combined and globally graded as ONE evidence set.
-#
-# Do not use this path for normal reference grading.
-# ---------------------------------------------------------------------------
-
-
 def _format_legacy_candidates(groups):
-
     candidates = []
-
     candidate_id = 0
 
     for group in groups:
-
         for chunk in group["chunks"]:
-
             candidates.append(
                 {
                     "candidate_id": candidate_id,
                     "question": group["question"],
-                    "expected_version": group[
-                        "expected_version"
-                    ],
-                    "expected_doc_type": group[
-                        "expected_doc_type"
-                    ],
+                    "expected_version": group["expected_version"],
+                    "expected_doc_type": group["expected_doc_type"],
                     "chunk_metadata": {
                         key: value
                         for key, value in chunk.items()
@@ -638,23 +439,13 @@ def _format_legacy_candidates(groups):
                     "chunk_text": chunk["text"],
                 }
             )
-
             candidate_id += 1
 
     return candidates
 
 
 def _grade_batch(groups):
-    """
-    Legacy migration grading path.
-
-    This remains temporarily so migration code does not break while we
-    redesign migration to use one combined evidence group.
-    """
-
-    candidates = _format_legacy_candidates(
-        groups
-    )
+    candidates = _format_legacy_candidates(groups)
 
     if not candidates:
         return {}, {}
@@ -688,7 +479,6 @@ A candidate passes only if all three checks are true.
     )
 
     try:
-
         response = client.models.generate_content(
             model=MODEL,
             contents=prompt,
@@ -697,39 +487,20 @@ A candidate passes only if all three checks are true.
             ),
         )
 
-        result = json.loads(
-            response.text.strip()
-        )
+        result = json.loads(response.text.strip())
 
         grades = {
             item["candidate_id"]: (
-                item.get(
-                    "relevant",
-                    False,
-                )
-                and item.get(
-                    "version_correct",
-                    False,
-                )
-                and item.get(
-                    "doc_type_correct",
-                    False,
-                )
+                item.get("relevant", False)
+                and item.get("version_correct", False)
+                and item.get("doc_type_correct", False)
             )
-            for item in result.get(
-                "results",
-                [],
-            )
+            for item in result.get("results", [])
         }
 
         rewrites = {
-            item["candidate_id"]: item[
-                "question"
-            ]
-            for item in result.get(
-                "rewritten_questions",
-                [],
-            )
+            item["candidate_id"]: item["question"]
+            for item in result.get("rewritten_questions", [])
             if item.get("question")
         }
 
@@ -741,7 +512,8 @@ A candidate passes only if all three checks are true.
         TypeError,
         KeyError,
         ValueError,
-    ):
+    ) as exc:
+        logger.exception("Legacy batch grading failed: %s", exc)
         return {}, {}
 
 
@@ -749,44 +521,26 @@ def _retrieve_groups(
     groups,
     retrieve_fn,
 ):
-    """
-    Legacy migration retrieval helper.
-    """
-
     retrieved = []
 
     for group in groups:
-
         result = retrieve_fn(
             group["question"],
-            expected_version=group[
-                "expected_version"
-            ],
+            expected_version=group["expected_version"],
         )
 
-        if isinstance(
-            result,
-            dict,
-        ):
-            chunks = result.get(
-                "chunks",
-                [],
-            )
+        if isinstance(result, dict):
+            chunks = result.get("chunks", [])
         else:
             chunks = result
 
-        if not isinstance(
-            chunks,
-            list,
-        ):
+        if not isinstance(chunks, list):
             chunks = []
 
         retrieved.append(
             {
                 **group,
-                "chunks": chunks[
-                    :MAX_GRADING_CHUNKS
-                ],
+                "chunks": chunks[:MAX_GRADING_CHUNKS],
             }
         )
 
@@ -797,66 +551,33 @@ def retrieve_and_grade_batch(
     groups,
     retrieve_fn,
 ):
-    """
-    Legacy multi-group API.
+    current_groups = [dict(group) for group in groups]
 
-    Kept temporarily for migration.
-
-    It will be replaced by a migration-wide global evidence grader in the
-    next architecture step.
-    """
-
-    current_groups = [
-        dict(group)
-        for group in groups
-    ]
-
-    for attempt in range(
-        MAX_RETRIES + 1
-    ):
-
+    for attempt in range(MAX_RETRIES + 1):
         current_groups = _retrieve_groups(
             current_groups,
             retrieve_fn,
         )
 
-        grades, rewrites = _grade_batch(
-            current_groups
-        )
+        grades, rewrites = _grade_batch(current_groups)
 
         passed_groups = []
-
         candidate_id = 0
-
         rewrite_by_group = {}
 
-        for group_index, group in enumerate(
-            current_groups
-        ):
-
+        for group_index, group in enumerate(current_groups):
             passed_chunks = []
 
             for chunk in group["chunks"]:
-
-                if grades.get(
-                    candidate_id,
-                    False,
-                ):
-                    passed_chunks.append(
-                        chunk
-                    )
+                if grades.get(candidate_id, False):
+                    passed_chunks.append(chunk)
 
                 if candidate_id in rewrites:
-                    rewrite_by_group[
-                        group_index
-                    ] = rewrites[
-                        candidate_id
-                    ]
+                    rewrite_by_group[group_index] = rewrites[candidate_id]
 
                 candidate_id += 1
 
             if passed_chunks:
-
                 passed_groups.append(
                     {
                         **group,
@@ -864,14 +585,10 @@ def retrieve_and_grade_batch(
                     }
                 )
 
-        if (
-            len(passed_groups)
-            == len(current_groups)
-            and current_groups
-        ):
-
+        if len(passed_groups) == len(current_groups) and current_groups:
             return {
                 "status": "found",
+                "evidence_sufficient": True,
                 "groups": passed_groups,
             }
 
@@ -881,18 +598,13 @@ def retrieve_and_grade_batch(
         current_groups = [
             {
                 **group,
-                "question": rewrite_by_group.get(
-                    i,
-                    group["question"],
-                ),
+                "question": rewrite_by_group.get(i, group["question"]),
             }
-            for i, group
-            in enumerate(current_groups)
+            for i, group in enumerate(current_groups)
         ]
 
     return {
         "status": "not_found",
+        "evidence_sufficient": False,
         "message": NOT_FOUND_MESSAGE,
     }
-
-

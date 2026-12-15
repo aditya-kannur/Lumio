@@ -1,10 +1,14 @@
 import json
+import logging
 import os
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
@@ -96,17 +100,13 @@ def _parse_generation_response(response_text):
 def generate_answer(question, graded_evidence):
     """
     Generate an answer only from evidence accepted by grading.
-
-    Returns:
-        {
-            "status": "found" | "not_found",
-            "answer": str,
-            "used_chunk_ids": list[str],
-            "citations": list[str]
-        }
     """
+    has_evidence = (
+        graded_evidence.get("status") == "found"
+        or bool(graded_evidence.get("evidence_sufficient"))
+    )
 
-    if not graded_evidence.get("evidence_sufficient"):
+    if not has_evidence:
         return {
             "status": "not_found",
             "answer": (
@@ -150,8 +150,12 @@ def generate_answer(question, graded_evidence):
         response = client.models.generate_content(
             model=MODEL,
             contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json"
+            ),
         )
-    except Exception:
+    except Exception as exc:
+        logger.exception("Generation Gemini call failed: %s", exc)
         return {
             "status": "generation_error",
             "error_type": "llm_service_error",
@@ -165,7 +169,8 @@ def generate_answer(question, graded_evidence):
 
     try:
         result = _parse_generation_response(response.text)
-    except (json.JSONDecodeError, AttributeError, TypeError):
+    except (json.JSONDecodeError, AttributeError, TypeError) as exc:
+        logger.exception("Generation JSON parse failed: %s", exc)
         return {
             "status": "generation_error",
             "error_type": "invalid_llm_response",
@@ -184,7 +189,6 @@ def generate_answer(question, graded_evidence):
     if not isinstance(used_chunk_ids, list):
         used_chunk_ids = []
 
-    # Only allow IDs that actually exist in graded evidence.
     used_chunk_ids = [
         chunk_id
         for chunk_id in used_chunk_ids

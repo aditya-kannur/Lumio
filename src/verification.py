@@ -1,12 +1,15 @@
 import json
+import logging
 import os
+import time
 
-from google import genai
 from dotenv import load_dotenv
-
+from google import genai
+from google.genai import types
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
 
 client = genai.Client(
     api_key=os.environ["GEMINI_API_KEY"]
@@ -53,14 +56,14 @@ Check all of the following:
    Use "none" when the answer is fully supported.
 
    Use "generation_issue" when:
-   - the supplied evidence contains enough information to answer the question,
-   - but Generation misunderstood, misused, or invented information.
+- the supplied evidence contains enough information to answer the question,
+- but Generation misunderstood, misused, or invented information.
 
    Use "evidence_issue" when:
-   - the supplied evidence does not contain enough information to answer
+- the supplied evidence does not contain enough information to answer
      the question,
-   - the required information is missing,
-   - or the retrieved evidence is fundamentally insufficient or wrong.
+- the required information is missing,
+- or the retrieved evidence is fundamentally insufficient or wrong.
 
 7. confidence
    Return a number from 0.0 to 1.0.
@@ -96,10 +99,7 @@ def _parse_verification_response(response_text):
 
     data = json.loads(raw)
 
-    failure_type = data.get(
-        "failure_type",
-        "none",
-    )
+    failure_type = data.get("failure_type", "none")
 
     if failure_type not in {
         "none",
@@ -109,32 +109,15 @@ def _parse_verification_response(response_text):
         failure_type = "generation_issue"
 
     return {
-        "verified": bool(
-            data.get("verified", False)
-        ),
-        "supported": bool(
-            data.get("supported", False)
-        ),
-        "version_mixed": bool(
-            data.get("version_mixed", False)
-        ),
-        "irrelevant_evidence": bool(
-            data.get("irrelevant_evidence", False)
-        ),
-        "citation_supported": bool(
-            data.get("citation_supported", False)
-        ),
-        "hallucination": bool(
-            data.get("hallucination", False)
-        ),
+        "verified": bool(data.get("verified", False)),
+        "supported": bool(data.get("supported", False)),
+        "version_mixed": bool(data.get("version_mixed", False)),
+        "irrelevant_evidence": bool(data.get("irrelevant_evidence", False)),
+        "citation_supported": bool(data.get("citation_supported", False)),
+        "hallucination": bool(data.get("hallucination", False)),
         "failure_type": failure_type,
-        "confidence": data.get(
-            "confidence",
-            0.0,
-        ),
-        "reason": str(
-            data.get("reason", "")
-        ).strip(),
+        "confidence": data.get("confidence", 0.0),
+        "reason": str(data.get("reason", "")).strip(),
     }
 
 
@@ -143,11 +126,6 @@ def verify_answer(
     answer_text,
     chunks,
 ):
-    """
-    Verify a generated answer against the exact evidence
-    used for generation.
-    """
-
     if not answer_text:
         return {
             "verified": False,
@@ -190,12 +168,30 @@ def verify_answer(
         source_text=source_text,
     )
 
-    try:
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=prompt,
-        )
-    except Exception:
+    response = None
+    last_exc = None
+    for attempt in range(1, 3):
+        try:
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json"
+                ),
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "Verification Gemini call failed (attempt %d/2): %s",
+                attempt,
+                exc,
+            )
+            if attempt < 2:
+                time.sleep(1.0)
+
+    if response is None:
+        logger.exception("Verification Gemini call failed after retries: %s", last_exc)
         return {
             "verified": False,
             "supported": False,
@@ -205,21 +201,18 @@ def verify_answer(
             "hallucination": False,
             "failure_type": "verification_error",
             "confidence": 0.0,
-            "reason": (
-                "The verification service is unavailable."
-            ),
+            "reason": "The verification service is unavailable.",
         }
 
     try:
-        result = _parse_verification_response(
-            response.text
-        )
+        result = _parse_verification_response(response.text)
     except (
         json.JSONDecodeError,
         AttributeError,
         TypeError,
         ValueError,
-    ):
+    ) as exc:
+        logger.exception("Verification JSON parse failed: %s", exc)
         return {
             "verified": False,
             "supported": False,
@@ -229,45 +222,23 @@ def verify_answer(
             "hallucination": False,
             "failure_type": "verification_error",
             "confidence": 0.0,
-            "reason": (
-                "The verification response could not be validated."
-            ),
+            "reason": "The verification response could not be validated.",
         }
 
-    confidence = result.get(
-        "confidence",
-        0.0,
-    )
+    confidence = result.get("confidence", 0.0)
 
     try:
         confidence = float(confidence)
     except (TypeError, ValueError):
         confidence = 0.0
 
-    confidence = max(
-        0.0,
-        min(1.0, confidence),
-    )
+    confidence = max(0.0, min(1.0, confidence))
 
-    supported = bool(
-        result.get("supported", False)
-    )
-
-    version_mixed = bool(
-        result.get("version_mixed", False)
-    )
-
-    irrelevant_evidence = bool(
-        result.get("irrelevant_evidence", False)
-    )
-
-    citation_supported = bool(
-        result.get("citation_supported", False)
-    )
-
-    hallucination = bool(
-        result.get("hallucination", False)
-    )
+    supported = bool(result.get("supported", False))
+    version_mixed = bool(result.get("version_mixed", False))
+    irrelevant_evidence = bool(result.get("irrelevant_evidence", False))
+    citation_supported = bool(result.get("citation_supported", False))
+    hallucination = bool(result.get("hallucination", False))
 
     verified = (
         supported
@@ -277,10 +248,7 @@ def verify_answer(
         and not hallucination
     )
 
-    failure_type = result.get(
-        "failure_type",
-        "none",
-    )
+    failure_type = result.get("failure_type", "none")
 
     if verified:
         failure_type = "none"
@@ -296,9 +264,7 @@ def verify_answer(
         "hallucination": hallucination,
         "failure_type": failure_type,
         "confidence": confidence,
-        "reason": str(
-            result.get("reason", "")
-        ).strip(),
+        "reason": str(result.get("reason", "")).strip(),
     }
 
 
@@ -307,22 +273,6 @@ def generate_verified_answer(
     graded_result,
     generation_result,
 ):
-    """
-    Final Generation → Verification step.
-
-    Grading provides:
-        - final/re-written query
-        - graded chunks
-
-    Generation provides:
-        - generated answer
-        - used chunk IDs
-        - citations
-
-    Verification validates the generated answer against
-    only the chunks actually used by Generation.
-    """
-
     if graded_result.get("status") != "found":
         return {
             "status": "not_found",
@@ -339,17 +289,8 @@ def generate_verified_answer(
             "confidence": 0.0,
         }
 
-    graded_chunks = graded_result.get(
-        "chunks",
-        [],
-    )
-
-    used_chunk_ids = set(
-        generation_result.get(
-            "used_chunk_ids",
-            [],
-        )
-    )
+    graded_chunks = graded_result.get("chunks", [])
+    used_chunk_ids = set(generation_result.get("used_chunk_ids", []))
 
     if not used_chunk_ids:
         return {
@@ -361,9 +302,7 @@ def generate_verified_answer(
             "verification": {
                 "verified": False,
                 "failure_type": "generation_issue",
-                "reason": (
-                    "Generation returned no supporting chunk IDs."
-                ),
+                "reason": "Generation returned no supporting chunk IDs.",
             },
         }
 
@@ -378,9 +317,7 @@ def generate_verified_answer(
             "status": "hallucination_flagged",
             "answer": None,
             "citations": [],
-            "used_chunk_ids": list(
-                used_chunk_ids
-            ),
+            "used_chunk_ids": list(used_chunk_ids),
             "confidence": 0.0,
             "verification": {
                 "verified": False,
@@ -407,10 +344,7 @@ def generate_verified_answer(
             ),
             "answer": None,
             "citations": [],
-            "used_chunk_ids": generation_result.get(
-                "used_chunk_ids",
-                [],
-            ),
+            "used_chunk_ids": generation_result.get("used_chunk_ids", []),
             "confidence": verdict["confidence"],
             "verification": verdict,
         }
@@ -418,15 +352,8 @@ def generate_verified_answer(
     return {
         "status": "ok",
         "answer": generation_result["answer"],
-        "citations": generation_result.get(
-            "citations",
-            [],
-        ),
-        "used_chunk_ids": generation_result.get(
-            "used_chunk_ids",
-            [],
-        ),
+        "citations": generation_result.get("citations", []),
+        "used_chunk_ids": generation_result.get("used_chunk_ids", []),
         "confidence": verdict["confidence"],
         "verification": verdict,
     }
-

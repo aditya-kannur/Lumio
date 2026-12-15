@@ -1,6 +1,6 @@
-
-import streamlit as st
+import uuid
 import requests
+import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -12,10 +12,14 @@ st.markdown("Ask questions about API versions, behavior changes, and migrations.
 if "history" not in st.session_state:
     st.session_state.history = []
 
+if "session_id" not in st.session_state:
+    st.session_state.session_id = str(uuid.uuid4())
+
 with st.sidebar:
     st.subheader("Conversation")
     if st.button("Clear chat", use_container_width=True):
         st.session_state.history = []
+        st.session_state.session_id = str(uuid.uuid4())
         st.rerun()
 
 question = st.chat_input("Ask a question about the Notion API...")
@@ -35,7 +39,10 @@ if question:
             try:
                 r = requests.post(
                     "http://localhost:8000/ask",
-                    json={"question": question},
+                    json={
+                        "question": question,
+                        "session_id": st.session_state.session_id,
+                    },
                     timeout=120,
                 )
                 r.raise_for_status()
